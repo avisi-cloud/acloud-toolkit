@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+
 	"github.com/avisi-cloud/acloud-toolkit/cmd"
 	versionpkg "github.com/avisi-cloud/acloud-toolkit/pkg/version"
 )
@@ -15,7 +17,9 @@ var (
 )
 
 func main() {
-	cmd.Execute()
+	if err := cmd.Execute(); err != nil {
+		os.Exit(1)
+	}
 }
 
 func init() {

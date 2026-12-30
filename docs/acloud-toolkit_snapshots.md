@@ -19,5 +19,6 @@ snapshot for working with Kubernetes CSI snapshots to automate various workflows
 * [acloud-toolkit snapshots delete](acloud-toolkit_snapshots_delete.md)	 - Delete all CSI snapshots created by a single snapshot create run
 * [acloud-toolkit snapshots import](acloud-toolkit_snapshots_import.md)	 - Import a raw snapshot ID into a CSI snapshot.
 * [acloud-toolkit snapshots list](acloud-toolkit_snapshots_list.md)	 - List all available CSI snapshots within the current namespace
+* [acloud-toolkit snapshots prune](acloud-toolkit_snapshots_prune.md)	 - Delete CSI snapshots older than a given age
 * [acloud-toolkit snapshots restore](acloud-toolkit_snapshots_restore.md)	 - Restore a Kubernetes PVC from a CSI snapshot.
 
