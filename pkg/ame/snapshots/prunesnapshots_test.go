@@ -1,0 +1,236 @@
+package snapshots
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const testMaxAge = 30 * day
+
+// newPVCSnapshot returns a ready snapshot of the PVC.
+func newPVCSnapshot(namespace, name, pvcName string, ageInDays int) *unstructured.Unstructured {
+	snapshot := newTestSnapshot(namespace, name, "")
+	snapshot.SetCreationTimestamp(metav1.NewTime(time.Now().Add(-time.Duration(ageInDays) * day)))
+	snapshot.Object["spec"] = map[string]any{"source": map[string]any{"persistentVolumeClaimName": pvcName}}
+	snapshot.Object["status"] = map[string]any{"readyToUse": true}
+	return snapshot
+}
+
+func newNotReadySnapshot(namespace, name, pvcName string, ageInDays int) *unstructured.Unstructured {
+	snapshot := newPVCSnapshot(namespace, name, pvcName, ageInDays)
+	snapshot.Object["status"] = map[string]any{"readyToUse": false}
+	return snapshot
+}
+
+func newSnapshotWithoutStatus(namespace, name, pvcName string, ageInDays int) *unstructured.Unstructured {
+	snapshot := newPVCSnapshot(namespace, name, pvcName, ageInDays)
+	delete(snapshot.Object, "status")
+	return snapshot
+}
+
+func TestParseAge(t *testing.T) {
+	for value, expected := range map[string]time.Duration{
+		"1d":      24 * time.Hour,
+		"30d":     720 * time.Hour,
+		"106751d": 106751 * day,
+		"720h":    720 * time.Hour,
+		"1h30m":   90 * time.Minute,
+	} {
+		t.Run(value, func(t *testing.T) {
+			age, err := parseAge(value)
+			require.NoError(t, err)
+			assert.Equal(t, expected, age)
+		})
+	}
+}
+
+func TestParseAgeRejectsInvalidValues(t *testing.T) {
+	for _, value := range []string{
+		"", " ", "d", "abc", "30", "30 d", "1.5d", "1d12h", "30D", "1w",
+		"0", "0d", "0h",
+		"-1d", "-24h", "-106752d", "-213504d",
+		"106752d", "213504d", "99999999999999999999d", "9999999999h",
+	} {
+		t.Run(value, func(t *testing.T) {
+			_, err := parseAge(value)
+			assert.ErrorContains(t, err, "invalid age")
+		})
+	}
+}
+
+func TestPruneRejectsInvalidAge(t *testing.T) {
+	assert.ErrorContains(t, Prune(context.Background(), PruneOpts{}), "invalid age")
+}
+
+func TestPruneSnapshots(t *testing.T) {
+	owned := newPVCSnapshot("ns-a", "owned", "data", 90)
+	owned.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner", UID: "owner-uid"}})
+
+	managed := newPVCSnapshot("ns-a", "managed", "data", 90)
+	managed.SetLabels(map[string]string{managedByLabelKey: "some-operator"})
+
+	newestManaged := newPVCSnapshot("ns-a", "newest-managed", "data", 1)
+	newestManaged.SetLabels(map[string]string{managedByLabelKey: "some-operator"})
+
+	imported := newPVCSnapshot("ns-a", "imported", "", 90)
+	imported.Object["spec"] = map[string]any{"source": map[string]any{"volumeSnapshotContentName": "content"}}
+
+	now := metav1.Now()
+	newestTerminating := newPVCSnapshot("ns-a", "newest-terminating", "data", 1)
+	newestTerminating.SetDeletionTimestamp(&now)
+	newestTerminating.SetFinalizers([]string{"example.com/finalizer"})
+
+	tests := map[string]struct {
+		snapshots []runtime.Object
+		expected  []string
+	}{
+		"deletes only snapshots older than the given age": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "new", "data", 1),
+				newPVCSnapshot("ns-a", "recent", "data", 29),
+				newPVCSnapshot("ns-a", "old", "data", 31),
+			},
+			expected: []string{"ns-a/new", "ns-a/recent"},
+		},
+		"keeps the newest ready snapshot of each PVC whatever its age": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "data-1", "data", 90),
+				newPVCSnapshot("ns-a", "data-2", "data", 60),
+				newPVCSnapshot("ns-a", "data-3", "data", 75),
+				newPVCSnapshot("ns-a", "logs-1", "logs", 100),
+			},
+			expected: []string{"ns-a/data-2", "ns-a/logs-1"},
+		},
+		"a newer snapshot that is not ready does not replace the newest ready one": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "ready", "data", 90),
+				newNotReadySnapshot("ns-a", "not-ready-old", "data", 60),
+				newNotReadySnapshot("ns-a", "not-ready-new", "data", 1),
+			},
+			expected: []string{"ns-a/ready", "ns-a/not-ready-new"},
+		},
+		"a snapshot without status is not ready": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "ready", "data", 90),
+				newSnapshotWithoutStatus("ns-a", "no-status-old", "data", 60),
+				newSnapshotWithoutStatus("ns-a", "no-status-new", "data", 1),
+			},
+			expected: []string{"ns-a/ready", "ns-a/no-status-new"},
+		},
+		"PVCs with the same name in two namespaces are different PVCs": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "snapshot", "data", 90),
+				newPVCSnapshot("ns-b", "snapshot", "data", 60),
+				newPVCSnapshot("ns-b", "snapshot-old", "data", 90),
+			},
+			expected: []string{"ns-a/snapshot", "ns-b/snapshot"},
+		},
+		"skips snapshots without a source PVC": {
+			snapshots: []runtime.Object{imported},
+			expected:  []string{"ns-a/imported"},
+		},
+		"skips snapshots with an owner reference": {
+			snapshots: []runtime.Object{newPVCSnapshot("ns-a", "new", "data", 1), owned},
+			expected:  []string{"ns-a/new", "ns-a/owned"},
+		},
+		"skips snapshots with a managed-by label": {
+			snapshots: []runtime.Object{newPVCSnapshot("ns-a", "new", "data", 1), managed},
+			expected:  []string{"ns-a/new", "ns-a/managed"},
+		},
+		"a skipped snapshot does not count as the newest ready one": {
+			snapshots: []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), newestManaged},
+			expected:  []string{"ns-a/old", "ns-a/newest-managed"},
+		},
+		"a snapshot that is being deleted does not count as the newest ready one": {
+			snapshots: []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), newestTerminating},
+			expected:  []string{"ns-a/old", "ns-a/newest-terminating"},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeSnapshotClient(test.snapshots...)
+
+			require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false))
+
+			assert.ElementsMatch(t, test.expected, remainingSnapshots(t, client))
+		})
+	}
+}
+
+func prunableTestSnapshots() []runtime.Object {
+	return []runtime.Object{
+		newPVCSnapshot("ns-a", "new", "data", 1),
+		newPVCSnapshot("ns-a", "old-1", "data", 60),
+		newPVCSnapshot("ns-a", "old-2", "data", 90),
+		newPVCSnapshot("ns-b", "new", "data", 1),
+		newPVCSnapshot("ns-b", "old", "data", 60),
+	}
+}
+
+func TestPruneSnapshotsDryRun(t *testing.T) {
+	client := newFakeSnapshotClient(prunableTestSnapshots()...)
+
+	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, true))
+
+	assert.Len(t, remainingSnapshots(t, client), 5, "dry-run deletes nothing")
+}
+
+func TestPruneSnapshotsInOneNamespace(t *testing.T) {
+	client := newFakeSnapshotClient(prunableTestSnapshots()...)
+
+	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-a", testMaxAge, false))
+
+	assert.ElementsMatch(t, []string{"ns-a/new", "ns-b/new", "ns-b/old"}, remainingSnapshots(t, client))
+}
+
+func TestPruneSnapshotsInAllNamespaces(t *testing.T) {
+	client := newFakeSnapshotClient(prunableTestSnapshots()...)
+
+	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false))
+
+	assert.ElementsMatch(t, []string{"ns-a/new", "ns-b/new"}, remainingSnapshots(t, client))
+}
+
+func TestPruneSnapshotsContinuesAfterFailedDelete(t *testing.T) {
+	client := newFakeSnapshotClient(prunableTestSnapshots()...)
+	errDelete := errors.New("delete refused")
+	client.PrependReactor("delete", "volumesnapshots", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.DeleteAction).GetName() == "old-1" {
+			return true, nil, errDelete
+		}
+		return false, nil, nil
+	})
+
+	err := pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false)
+
+	require.ErrorIs(t, err, errDelete)
+	assert.ErrorContains(t, err, "ns-a/old-1")
+	assert.ElementsMatch(t, []string{"ns-a/new", "ns-a/old-1", "ns-b/new"}, remainingSnapshots(t, client))
+}
+
+func TestPruneSnapshotsOnlyDeletesListedObject(t *testing.T) {
+	client := newFakeSnapshotClient(prunableTestSnapshots()...)
+
+	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-b", testMaxAge, false))
+
+	var uids []types.UID
+	for _, action := range client.Actions() {
+		if deleteAction, ok := action.(k8stesting.DeleteAction); ok {
+			preconditions := deleteAction.GetDeleteOptions().Preconditions
+			require.NotNil(t, preconditions)
+			require.NotNil(t, preconditions.UID)
+			uids = append(uids, *preconditions.UID)
+		}
+	}
+	assert.Equal(t, []types.UID{"ns-b-old-uid"}, uids)
+}

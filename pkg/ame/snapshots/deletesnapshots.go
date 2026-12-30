@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -63,6 +64,12 @@ func deleteSnapshotsByBatch(ctx context.Context, client dynamic.Interface, names
 	}
 
 	fmt.Printf("Deleting %d snapshot(s) with label %s...\n", len(snapshotsToDelete), selector)
+	return deleteSnapshots(ctx, client, snapshotsToDelete)
+}
+
+// deleteSnapshots deletes exactly the given VolumeSnapshots: the UID precondition protects a snapshot that was recreated
+// under the same name. A failed delete doesn't stop the rest, all failures are returned as one error.
+func deleteSnapshots(ctx context.Context, client dynamic.Interface, snapshotsToDelete []volumesnapshotv1.VolumeSnapshot) error {
 	var errs []error
 	deleted := 0
 	for _, snapshot := range snapshotsToDelete {

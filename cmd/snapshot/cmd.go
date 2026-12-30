@@ -22,5 +22,6 @@ func NewSnapshotCmd() *cobra.Command {
 	cmds.AddCommand(NewSnapshotCreateCmd(nil))
 	cmds.AddCommand(NewImportCmd(nil))
 	cmds.AddCommand(NewDeleteCmd(nil))
+	cmds.AddCommand(NewPruneCmd(nil))
 	return cmds
 }
