@@ -40,14 +40,16 @@ func NewPruneCmd(runOptions *pruneOptions) *cobra.Command {
 
 By default it runs in dry-run mode, which only shows the snapshots that would be deleted. Use --dry-run=false to actually delete them. This is different from ` + "`acloud-toolkit snapshots delete`" + `, which deletes right away unless you pass --dry-run.
 
-The newest snapshot of each source PVC that is ready to use is always kept, whatever its age. The following snapshots are skipped by default, and don't count as the newest snapshot of a PVC:
+The newest snapshot of each source PVC that is ready to use is always kept, whatever its age. Snapshots that are not ready are deleted once they are older than the given age. A PVC is recognized by its namespace and name: if it was deleted and created again under the same name, the snapshots of the old and the new volume count as snapshots of one PVC.
+
+The following snapshots are skipped by default, and don't count as the newest snapshot of a PVC:
 - snapshots without a source PVC, such as imported snapshots
 - snapshots with an owner reference
 - snapshots with an ` + "`app.kubernetes.io/managed-by`" + ` label
 
 Use --include-skipped to prune these as well. The newest one of them that is ready to use is then also kept for each source PVC. Snapshots without a source PVC have no such protection: all of them older than the given age are deleted. Snapshots that are already being deleted are always skipped.
 
-Whether the underlying snapshot data is removed as well depends on the deletion policy of the VolumeSnapshotClass.`,
+Whether the underlying snapshot data is removed as well depends on the deletion policy of the VolumeSnapshotContent, which normally comes from the VolumeSnapshotClass. Snapshots imported with ` + "`acloud-toolkit snapshots import`" + ` keep their data.`,
 		Example: `
 # Show the snapshots older than 30 days in the current namespace that would be deleted:
 acloud-toolkit snapshots prune --older-than 30d
@@ -63,6 +65,8 @@ acloud-toolkit snapshots prune -A --older-than 30d --include-skipped
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// The usage text would only hide which snapshots failed.
+			cmd.SilenceUsage = true
 			return snapshots.Prune(cmd.Context(), snapshots.PruneOpts{
 				OlderThan:      runOptions.olderThan,
 				Namespace:      runOptions.namespace,

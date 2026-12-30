@@ -105,6 +105,7 @@ func TestDeleteSnapshotsByBatchOnlyDeletesListedObject(t *testing.T) {
 	require.NotNil(t, preconditions)
 	require.NotNil(t, preconditions.UID)
 	assert.Equal(t, types.UID("ns-a-a-batch1-uid"), *preconditions.UID)
+	assert.Nil(t, preconditions.ResourceVersion, "new snapshots still get status updates, which must not block the delete")
 }
 
 func TestDeleteSnapshotsByBatchDryRun(t *testing.T) {

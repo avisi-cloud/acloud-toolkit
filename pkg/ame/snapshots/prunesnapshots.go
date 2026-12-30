@@ -30,7 +30,8 @@ type PruneOpts struct {
 	AllNamespaces bool
 	// IncludeSkipped also prunes the snapshots that are skipped by default, see isSkippedByDefault.
 	IncludeSkipped bool
-	DryRun         bool
+	// DryRun only shows the snapshots. The zero value deletes them.
+	DryRun bool
 }
 
 // Prune deletes the VolumeSnapshots older than opts.OlderThan. See selectSnapshotsToPrune for the snapshots it keeps.
@@ -55,7 +56,7 @@ func Prune(ctx context.Context, opts PruneOpts) error {
 	if err != nil {
 		return err
 	}
-	return pruneSnapshots(ctx, client, namespace, olderThan, opts.IncludeSkipped, opts.DryRun)
+	return pruneSnapshots(ctx, client, namespace, olderThan, opts)
 }
 
 // parseAge parses a positive age in whole days (30d) or as a Go duration (720h).
@@ -80,39 +81,47 @@ func parseAge(value string) (time.Duration, error) {
 	return age, nil
 }
 
-func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace string, olderThan time.Duration, includeSkipped, dryRun bool) error {
+func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace string, olderThan time.Duration, opts PruneOpts) error {
 	allSnapshots, err := listVolumeSnapshots(ctx, client, namespace, "")
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	snapshotsToDelete := selectSnapshotsToPrune(allSnapshots, now.Add(-olderThan), includeSkipped)
+	cutoff := now.Add(-olderThan).Truncate(time.Second)
+	fmt.Printf("Looking for snapshots created before %s\n\n", cutoff.UTC().Format(time.RFC3339))
+	snapshotsToDelete := selectSnapshotsToPrune(allSnapshots, cutoff, opts.IncludeSkipped)
 	if len(snapshotsToDelete) == 0 {
 		fmt.Println("No snapshots found to prune")
 		return nil
 	}
 
-	body := make([][]string, 0, len(snapshotsToDelete))
-	for _, snapshot := range snapshotsToDelete {
-		body = append(body, []string{
+	table.Print([]string{"Namespace", "Name", "Source PVC", "Age"}, pruneTableRows(snapshotsToDelete, now))
+
+	if opts.DryRun {
+		fmt.Printf("\n%d snapshot(s) would be deleted (dry-run). Use --dry-run=false to delete them.\n", len(snapshotsToDelete))
+		return nil
+	}
+
+	fmt.Printf("\nDeleting %d snapshot(s)...\n", len(snapshotsToDelete))
+	// A snapshot that changed in the meantime may no longer qualify, for example because it became ready.
+	return deleteSnapshots(ctx, client, snapshotsToDelete, true)
+}
+
+func pruneTableRows(snapshots []volumesnapshotv1.VolumeSnapshot, now time.Time) [][]string {
+	rows := make([][]string, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		rows = append(rows, []string{
 			snapshot.GetNamespace(),
 			snapshot.GetName(),
 			sourcePVCName(snapshot),
 			duration.HumanDuration(now.Sub(snapshot.GetCreationTimestamp().Time)),
 		})
 	}
-	table.Print([]string{"Namespace", "Name", "Source PVC", "Age"}, body)
-
-	if dryRun {
-		fmt.Printf("\n%d snapshot(s) would be deleted (dry-run). Use --dry-run=false to delete them.\n", len(snapshotsToDelete))
-		return nil
-	}
-
-	fmt.Printf("\nDeleting %d snapshot(s)...\n", len(snapshotsToDelete))
-	return deleteSnapshots(ctx, client, snapshotsToDelete)
+	return rows
 }
 
 // selectSnapshotsToPrune returns the snapshots created before cutoff, except for the newest ready one of each source PVC.
+// If several share the newest creation timestamp, which has a precision of one second, all of them are kept.
 // Snapshots that are already being deleted are left out, and never count as the newest ready one.
 //
 // The newest ready one is determined separately for the snapshots that are skipped by default. If a snapshot managed by
@@ -128,7 +137,7 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 	}
 
 	var candidates []volumesnapshotv1.VolumeSnapshot
-	newestReady := map[group]volumesnapshotv1.VolumeSnapshot{}
+	newestReady := map[group]time.Time{}
 	for _, snapshot := range allSnapshots {
 		if snapshot.GetDeletionTimestamp() != nil || (isSkippedByDefault(snapshot) && !includeSkipped) {
 			continue
@@ -138,8 +147,8 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 			continue
 		}
 		key := groupOf(snapshot)
-		if newest, ok := newestReady[key]; !ok || snapshot.CreationTimestamp.After(newest.CreationTimestamp.Time) {
-			newestReady[key] = snapshot
+		if newest, ok := newestReady[key]; !ok || snapshot.CreationTimestamp.After(newest) {
+			newestReady[key] = snapshot.CreationTimestamp.Time
 		}
 	}
 
@@ -148,7 +157,7 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 		if !snapshot.CreationTimestamp.Time.Before(cutoff) {
 			continue
 		}
-		if newest, ok := newestReady[groupOf(snapshot)]; ok && newest.GetName() == snapshot.GetName() {
+		if newest, ok := newestReady[groupOf(snapshot)]; ok && isReady(snapshot) && snapshot.CreationTimestamp.Time.Equal(newest) {
 			continue
 		}
 		selected = append(selected, snapshot)

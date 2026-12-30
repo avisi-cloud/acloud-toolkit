@@ -78,7 +78,11 @@ acloud-toolkit snapshot delete --namespace my-namespace --batch-id before-upgrad
 
 `snapshot prune` deletes snapshots older than `--older-than` (`30d`, or a Go duration such as `720h`). It only shows
 what would be deleted unless you pass `--dry-run=false`. The newest ready snapshot of each PVC is always kept.
-Imported snapshots and snapshots that belong to another tool are skipped, unless you pass `--include-skipped`.
+A PVC that was deleted and created again under the same name counts as one PVC.
+
+Snapshots without a source PVC (such as imported ones), with an owner reference or with an
+`app.kubernetes.io/managed-by` label are skipped, unless you pass `--include-skipped`. Snapshots of other tools that set
+neither are not skipped, so check the preview first.
 
 ```bash
 acloud-toolkit snapshot prune -A --older-than 30d                    # Preview what will be deleted

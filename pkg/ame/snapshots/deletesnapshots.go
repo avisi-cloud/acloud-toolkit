@@ -9,6 +9,7 @@ import (
 	kubeerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/utils/ptr"
 
 	"github.com/avisi-cloud/acloud-toolkit/pkg/k8s"
 )
@@ -64,17 +65,22 @@ func deleteSnapshotsByBatch(ctx context.Context, client dynamic.Interface, names
 	}
 
 	fmt.Printf("Deleting %d snapshot(s) with label %s...\n", len(snapshotsToDelete), selector)
-	return deleteSnapshots(ctx, client, snapshotsToDelete)
+	return deleteSnapshots(ctx, client, snapshotsToDelete, false)
 }
 
 // deleteSnapshots deletes exactly the given VolumeSnapshots: the UID precondition protects a snapshot that was recreated
-// under the same name. A failed delete doesn't stop the rest, all failures are returned as one error.
-func deleteSnapshots(ctx context.Context, client dynamic.Interface, snapshotsToDelete []volumesnapshotv1.VolumeSnapshot) error {
+// under the same name. With onlyUnchanged, deleting a snapshot that was modified after it was listed fails as well.
+// A failed delete doesn't stop the rest, all failures are returned as one error.
+func deleteSnapshots(ctx context.Context, client dynamic.Interface, snapshotsToDelete []volumesnapshotv1.VolumeSnapshot, onlyUnchanged bool) error {
 	var errs []error
 	deleted := 0
 	for _, snapshot := range snapshotsToDelete {
+		preconditions := metav1.NewUIDPreconditions(string(snapshot.GetUID()))
+		if onlyUnchanged {
+			preconditions.ResourceVersion = ptr.To(snapshot.GetResourceVersion())
+		}
 		err := client.Resource(volumesnapshotResource).Namespace(snapshot.GetNamespace()).Delete(ctx, snapshot.GetName(), metav1.DeleteOptions{
-			Preconditions: metav1.NewUIDPreconditions(string(snapshot.GetUID())),
+			Preconditions: preconditions,
 		})
 		if err != nil && !kubeerrors.IsNotFound(err) {
 			fmt.Printf("  failed to delete %s/%s: %v\n", snapshot.GetNamespace(), snapshot.GetName(), err)

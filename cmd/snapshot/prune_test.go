@@ -8,10 +8,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPruneDryRunDefaultsToTrue(t *testing.T) {
-	dryRun, err := NewPruneCmd(nil).Flags().GetBool("dry-run")
+func TestPruneFlagDefaultsAreSafe(t *testing.T) {
+	flags := NewPruneCmd(nil).Flags()
+
+	dryRun, err := flags.GetBool("dry-run")
 	require.NoError(t, err)
 	assert.True(t, dryRun)
+
+	includeSkipped, err := flags.GetBool("include-skipped")
+	require.NoError(t, err)
+	assert.False(t, includeSkipped)
 }
 
 func TestPruneRejectsInvalidFlags(t *testing.T) {
