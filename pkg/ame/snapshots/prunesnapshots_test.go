@@ -111,6 +111,7 @@ func TestPruneSnapshots(t *testing.T) {
 	tests := map[string]struct {
 		snapshots      []runtime.Object
 		includeSkipped bool
+		includeNewest  bool
 		expected       []string
 	}{
 		"deletes only snapshots older than the given age": {
@@ -207,16 +208,59 @@ func TestPruneSnapshots(t *testing.T) {
 			includeSkipped: true,
 			expected:       []string{"ns-a/old", "ns-a/newest-terminating"},
 		},
+		"include newest: deletes the newest ready snapshot of a PVC if it is old enough": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "data-1", "data", 90),
+				newPVCSnapshot("ns-a", "data-2", "data", 60),
+				newPVCSnapshot("ns-a", "logs-1", "logs", 90),
+				newPVCSnapshot("ns-a", "logs-2", "logs", 1),
+			},
+			includeNewest: true,
+			expected:      []string{"ns-a/logs-2"},
+		},
+		"include newest: snapshots that are skipped by default are still skipped": {
+			snapshots:     []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), managed, owned, imported},
+			includeNewest: true,
+			expected:      []string{"ns-a/managed", "ns-a/owned", "ns-a/imported"},
+		},
+		"include newest and skipped: deletes everything that is old enough": {
+			snapshots:      []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), managed, owned, imported, newestManaged},
+			includeSkipped: true,
+			includeNewest:  true,
+			expected:       []string{"ns-a/newest-managed"},
+		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			client := newFakeSnapshotClient(test.snapshots...)
 
-			require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, PruneOpts{IncludeSkipped: test.includeSkipped}))
+			require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, PruneOpts{IncludeSkipped: test.includeSkipped, IncludeNewest: test.includeNewest}))
 
 			assert.ElementsMatch(t, test.expected, remainingSnapshots(t, client))
 		})
 	}
+}
+
+func TestSelectSnapshotsToPruneCountsKeptNewest(t *testing.T) {
+	var allSnapshots []volumesnapshotv1.VolumeSnapshot
+	for _, object := range []*unstructured.Unstructured{
+		newPVCSnapshot("ns-a", "data-1", "data", 90),
+		newPVCSnapshot("ns-a", "data-2", "data", 60),
+		newPVCSnapshot("ns-a", "logs", "logs", 1),
+	} {
+		var snapshot volumesnapshotv1.VolumeSnapshot
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &snapshot))
+		allSnapshots = append(allSnapshots, snapshot)
+	}
+	cutoff := time.Now().Add(-testMaxAge)
+
+	selected, keptNewest := selectSnapshotsToPrune(allSnapshots, cutoff, PruneOpts{})
+	assert.Len(t, selected, 1)
+	assert.Equal(t, 1, keptNewest, "only counts the kept snapshots that are older than the cutoff")
+
+	selected, keptNewest = selectSnapshotsToPrune(allSnapshots, cutoff, PruneOpts{IncludeNewest: true})
+	assert.Len(t, selected, 2)
+	assert.Zero(t, keptNewest)
 }
 
 func prunableTestSnapshots() []runtime.Object {
