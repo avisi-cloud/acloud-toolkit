@@ -18,6 +18,10 @@ func TestPruneFlagDefaultsAreSafe(t *testing.T) {
 	includeSkipped, err := flags.GetBool("include-skipped")
 	require.NoError(t, err)
 	assert.False(t, includeSkipped)
+
+	includeNewest, err := flags.GetBool("include-newest")
+	require.NoError(t, err)
+	assert.False(t, includeNewest)
 }
 
 func TestPruneRejectsInvalidFlags(t *testing.T) {

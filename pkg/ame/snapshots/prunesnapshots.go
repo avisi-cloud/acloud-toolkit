@@ -30,6 +30,8 @@ type PruneOpts struct {
 	AllNamespaces bool
 	// IncludeSkipped also prunes the snapshots that are skipped by default, see isSkippedByDefault.
 	IncludeSkipped bool
+	// IncludeNewest also prunes the newest ready snapshot of each source PVC, which is kept by default.
+	IncludeNewest bool
 	// DryRun only shows the snapshots. The zero value deletes them.
 	DryRun bool
 }
@@ -89,7 +91,10 @@ func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace str
 	now := time.Now()
 	cutoff := now.Add(-olderThan).Truncate(time.Second)
 	fmt.Printf("Looking for snapshots created before %s\n\n", cutoff.UTC().Format(time.RFC3339))
-	snapshotsToDelete := selectSnapshotsToPrune(allSnapshots, cutoff, opts.IncludeSkipped)
+	snapshotsToDelete, keptNewest := selectSnapshotsToPrune(allSnapshots, cutoff, opts)
+	if keptNewest > 0 {
+		fmt.Printf("Keeping %d snapshot(s) created before that: the newest ready snapshot of each PVC is kept. Use --include-newest to prune them as well.\n\n", keptNewest)
+	}
 	if len(snapshotsToDelete) == 0 {
 		fmt.Println("No snapshots found to prune")
 		return nil
@@ -120,14 +125,15 @@ func pruneTableRows(snapshots []volumesnapshotv1.VolumeSnapshot, now time.Time) 
 	return rows
 }
 
-// selectSnapshotsToPrune returns the snapshots created before cutoff, except for the newest ready one of each source PVC.
+// selectSnapshotsToPrune returns the snapshots created before cutoff, except for the newest ready one of each source PVC
+// unless opts.IncludeNewest is set. It also returns how many snapshots created before cutoff are kept for that reason.
 // If several share the newest creation timestamp, which has a precision of one second, all of them are kept.
 // Snapshots that are already being deleted are left out, and never count as the newest ready one.
 //
 // The newest ready one is determined separately for the snapshots that are skipped by default. If a snapshot managed by
 // another tool counted for the others as well, all others could be deleted, and the last usable one would be gone once
 // that tool cleans up its own.
-func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cutoff time.Time, includeSkipped bool) []volumesnapshotv1.VolumeSnapshot {
+func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cutoff time.Time, opts PruneOpts) (selected []volumesnapshotv1.VolumeSnapshot, keptNewest int) {
 	type group struct {
 		namespace, pvcName string
 		skippedByDefault   bool
@@ -139,11 +145,11 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 	var candidates []volumesnapshotv1.VolumeSnapshot
 	newestReady := map[group]time.Time{}
 	for _, snapshot := range allSnapshots {
-		if snapshot.GetDeletionTimestamp() != nil || (isSkippedByDefault(snapshot) && !includeSkipped) {
+		if snapshot.GetDeletionTimestamp() != nil || (isSkippedByDefault(snapshot) && !opts.IncludeSkipped) {
 			continue
 		}
 		candidates = append(candidates, snapshot)
-		if !isReady(snapshot) || sourcePVCName(snapshot) == "" {
+		if opts.IncludeNewest || !isReady(snapshot) || sourcePVCName(snapshot) == "" {
 			continue
 		}
 		key := groupOf(snapshot)
@@ -152,17 +158,17 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 		}
 	}
 
-	var selected []volumesnapshotv1.VolumeSnapshot
 	for _, snapshot := range candidates {
 		if !snapshot.CreationTimestamp.Time.Before(cutoff) {
 			continue
 		}
 		if newest, ok := newestReady[groupOf(snapshot)]; ok && isReady(snapshot) && snapshot.CreationTimestamp.Time.Equal(newest) {
+			keptNewest++
 			continue
 		}
 		selected = append(selected, snapshot)
 	}
-	return selected
+	return selected, keptNewest
 }
 
 // isSkippedByDefault reports whether the snapshot has no source PVC (such as an imported one) or belongs to something
