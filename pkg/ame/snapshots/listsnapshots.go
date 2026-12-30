@@ -3,9 +3,13 @@ package snapshots
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
 
 	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/utils/ptr"
 
 	"github.com/avisi-cloud/acloud-toolkit/pkg/k8s"
 	"github.com/avisi-cloud/acloud-toolkit/pkg/table"
@@ -43,61 +47,51 @@ func List(ctx context.Context, namespace string, allNamespaces, fetchSnapshotHan
 		return err
 	}
 
-	// Format output
+	header := []string{"Namespace", "Name", "Ready", "Source", "Restoresize", "Classname", "Content", "Age", "Batch"}
+	if fetchSnapshotHandle {
+		header = append(header, "Snapshot Handle")
+	}
+	now := time.Now()
 	body := make([][]string, 0, len(listSnapshots))
 	for _, snapshot := range listSnapshots {
-		sourceName := ""
-		if snapshot.Spec.Source.PersistentVolumeClaimName != nil {
-			sourceName = fmt.Sprintf("pvc/%s", *snapshot.Spec.Source.PersistentVolumeClaimName)
-		}
-		if snapshot.Spec.Source.VolumeSnapshotContentName != nil {
-			sourceName = fmt.Sprintf("volumesnapshot/%s", *snapshot.Spec.Source.VolumeSnapshotContentName)
-		}
-		contentName := getVolumeSnapshotContentNameForSnapshot(snapshot)
-
-		snapshotClassName := ""
-		if snapshot.Spec.VolumeSnapshotClassName != nil {
-			snapshotClassName = *snapshot.Spec.VolumeSnapshotClassName
-		}
-		size := ""
-		if snapshot.Status != nil && snapshot.Status.RestoreSize != nil {
-			size = snapshot.Status.RestoreSize.String()
-		}
-
-		snapshotHandle := ""
+		row := listTableRow(snapshot, now)
 		if fetchSnapshotHandle {
-			snapshotHandle, err = getSnapshotHandle(ctx, contentName, client)
+			snapshotHandle, err := getSnapshotHandle(ctx, getVolumeSnapshotContentNameForSnapshot(snapshot), client)
 			if err != nil {
 				return err
 			}
+			row = append(row, snapshotHandle)
 		}
-
-		body = append(body, []string{
-			snapshot.GetNamespace(),
-			snapshot.Name,
-			sourceName,
-			contentName,
-			size,
-			fmt.Sprintf("%v", snapshot.Status != nil && snapshot.Status.ReadyToUse != nil && *snapshot.Status.ReadyToUse),
-			snapshotClassName,
-			snapshot.GetLabels()[SnapshotBatchLabelKey],
-			snapshotHandle,
-		})
+		body = append(body, row)
 	}
-
-	table.Print([]string{
-		"Namespace",
-		"Name",
-		"Source",
-		"Content",
-		"Size",
-		"Ready",
-		"Classname",
-		"Batch",
-		"Snapshot Handle",
-	}, body)
+	table.Print(header, body)
 
 	return nil
+}
+
+func listTableRow(snapshot volumesnapshotv1.VolumeSnapshot, now time.Time) []string {
+	sourceName := ""
+	if snapshot.Spec.Source.PersistentVolumeClaimName != nil {
+		sourceName = fmt.Sprintf("pvc/%s", *snapshot.Spec.Source.PersistentVolumeClaimName)
+	}
+	if snapshot.Spec.Source.VolumeSnapshotContentName != nil {
+		sourceName = fmt.Sprintf("volumesnapshot/%s", *snapshot.Spec.Source.VolumeSnapshotContentName)
+	}
+	restoreSize := ""
+	if snapshot.Status != nil && snapshot.Status.RestoreSize != nil {
+		restoreSize = snapshot.Status.RestoreSize.String()
+	}
+	return []string{
+		snapshot.GetNamespace(),
+		snapshot.GetName(),
+		strconv.FormatBool(isReady(snapshot)),
+		sourceName,
+		restoreSize,
+		ptr.Deref(snapshot.Spec.VolumeSnapshotClassName, ""),
+		getVolumeSnapshotContentNameForSnapshot(snapshot),
+		duration.HumanDuration(now.Sub(snapshot.GetCreationTimestamp().Time)),
+		snapshot.GetLabels()[SnapshotBatchLabelKey],
+	}
 }
 
 func getSnapshotHandle(ctx context.Context, contentName string, client *dynamic.DynamicClient) (string, error) {
