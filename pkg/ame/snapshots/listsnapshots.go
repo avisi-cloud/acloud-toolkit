@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -94,19 +95,23 @@ func listTableRow(snapshot volumesnapshotv1.VolumeSnapshot, now time.Time) []str
 	}
 }
 
-func getSnapshotHandle(ctx context.Context, contentName string, client *dynamic.DynamicClient) (string, error) {
-	if contentName != "" {
-		content, err := geVolumeSnapshotContent(ctx, client, contentName)
-		if err != nil && err != ErrNoVolumeSnapshotContentFound {
-			return "", err
-		}
-		if content.Status.SnapshotHandle != nil {
-			return *content.Status.SnapshotHandle, nil
-		} else if content.Spec.Source.SnapshotHandle != nil {
-			return *content.Spec.Source.SnapshotHandle, nil
-		}
+// getSnapshotHandle returns an empty string if the content has no handle yet or no longer exists, for example because
+// the snapshot is being deleted.
+func getSnapshotHandle(ctx context.Context, contentName string, client dynamic.Interface) (string, error) {
+	if contentName == "" {
+		return "", nil
 	}
-	return "", nil
+	content, err := geVolumeSnapshotContent(ctx, client, contentName)
+	if errors.Is(err, ErrNoVolumeSnapshotContentFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if content.Status != nil && content.Status.SnapshotHandle != nil {
+		return *content.Status.SnapshotHandle, nil
+	}
+	return ptr.Deref(content.Spec.Source.SnapshotHandle, ""), nil
 }
 
 func getVolumeSnapshotContentNameForSnapshot(snapshot volumesnapshotv1.VolumeSnapshot) string {

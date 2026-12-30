@@ -77,7 +77,7 @@ func getDefaultVolumeSnapshotClass(ctx context.Context, client *dynamic.DynamicC
 	return nil, ErrNoVolumeSnapshotClassFound
 }
 
-func geVolumeSnapshotContent(ctx context.Context, client *dynamic.DynamicClient, name string) (*volumesnapshotv1.VolumeSnapshotContent, error) {
+func geVolumeSnapshotContent(ctx context.Context, client dynamic.Interface, name string) (*volumesnapshotv1.VolumeSnapshotContent, error) {
 	volumeSnapshotContent, err := client.Resource(volumesnapshotContentResource).Get(ctx, name, metav1.GetOptions{})
 	if err != nil && !kubeerrors.IsNotFound(err) {
 		return nil, err
