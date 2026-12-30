@@ -10,6 +10,8 @@ By default, this command lists all snapshots in the current namespace. You can a
 
 The Batch column shows the batch id of snapshots created with `acloud-toolkit snapshot create`. Use --batch-id to only list the snapshots of one batch.
 
+Use -o wide to also show the handle of each snapshot at the storage provider. This is slower, because it takes an extra API request per snapshot.
+
 ```
 acloud-toolkit snapshots list [flags]
 ```
@@ -29,17 +31,21 @@ acloud-toolkit snapshot list -A
 
 # List the snapshots created by a single "snapshot create" run, in all namespaces:
 acloud-toolkit snapshot list -A --batch-id=20261106-142501-x7k2p
+
+# Also show the snapshot handles:
+acloud-toolkit snapshot list -o wide
 		
 ```
 
 ### Options
 
 ```
-  -A, --all-namespaces     return results for all namespaces
-      --batch-id string    Only list snapshots of this batch (created by a single snapshot create run)
-  -S, --handles            show snapshot content handle (default true)
-  -h, --help               help for list
-  -n, --namespace string   If present, the namespace scope for this CLI request. Otherwise uses the namespace from the current Kubernetes context
+  -A, --all-namespaces[=true|false]   return results for all namespaces
+      --batch-id string               Only list snapshots of this batch (created by a single snapshot create run)
+  -S, --handles[=true|false]          show snapshot content handle, same as -o wide
+  -h, --help[=true|false]             help for list
+  -n, --namespace string              If present, the namespace scope for this CLI request. Otherwise uses the namespace from the current Kubernetes context
+  -o, --output string                 Output format. Use wide to also show the snapshot handles, which takes an extra API request per snapshot
 ```
 
 ### SEE ALSO
