@@ -9,9 +9,9 @@ import (
 	"time"
 
 	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/utils/ptr"
 
 	"github.com/avisi-cloud/acloud-toolkit/pkg/k8s"
 	"github.com/avisi-cloud/acloud-toolkit/pkg/table"
@@ -28,7 +28,9 @@ type PruneOpts struct {
 	OlderThan     string
 	Namespace     string
 	AllNamespaces bool
-	DryRun        bool
+	// IncludeSkipped also prunes the snapshots that are skipped by default, see isSkippedByDefault.
+	IncludeSkipped bool
+	DryRun         bool
 }
 
 // Prune deletes the VolumeSnapshots older than opts.OlderThan. See selectSnapshotsToPrune for the snapshots it keeps.
@@ -53,7 +55,7 @@ func Prune(ctx context.Context, opts PruneOpts) error {
 	if err != nil {
 		return err
 	}
-	return pruneSnapshots(ctx, client, namespace, olderThan, opts.DryRun)
+	return pruneSnapshots(ctx, client, namespace, olderThan, opts.IncludeSkipped, opts.DryRun)
 }
 
 // parseAge parses a positive age in whole days (30d) or as a Go duration (720h).
@@ -78,13 +80,13 @@ func parseAge(value string) (time.Duration, error) {
 	return age, nil
 }
 
-func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace string, olderThan time.Duration, dryRun bool) error {
+func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace string, olderThan time.Duration, includeSkipped, dryRun bool) error {
 	allSnapshots, err := listVolumeSnapshots(ctx, client, namespace, "")
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	snapshotsToDelete := selectSnapshotsToPrune(allSnapshots, now.Add(-olderThan))
+	snapshotsToDelete := selectSnapshotsToPrune(allSnapshots, now.Add(-olderThan), includeSkipped)
 	if len(snapshotsToDelete) == 0 {
 		fmt.Println("No snapshots found to prune")
 		return nil
@@ -95,7 +97,7 @@ func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace str
 		body = append(body, []string{
 			snapshot.GetNamespace(),
 			snapshot.GetName(),
-			*snapshot.Spec.Source.PersistentVolumeClaimName,
+			sourcePVCName(snapshot),
 			duration.HumanDuration(now.Sub(snapshot.GetCreationTimestamp().Time)),
 		})
 	}
@@ -110,29 +112,43 @@ func pruneSnapshots(ctx context.Context, client dynamic.Interface, namespace str
 	return deleteSnapshots(ctx, client, snapshotsToDelete)
 }
 
-// selectSnapshotsToPrune returns the prunable snapshots created before cutoff, except for the newest ready one of each
-// source PVC.
+// selectSnapshotsToPrune returns the snapshots created before cutoff, except for the newest ready one of each source PVC.
+// Snapshots that are already being deleted are left out, and never count as the newest ready one.
 //
-// Only prunable snapshots count for the newest ready one. If a snapshot managed by another tool counted as well, all
-// other snapshots of the PVC could be deleted, and the last usable one would be gone once that tool cleans up its own.
-func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cutoff time.Time) []volumesnapshotv1.VolumeSnapshot {
-	newestReady := map[types.NamespacedName]volumesnapshotv1.VolumeSnapshot{}
+// The newest ready one is determined separately for the snapshots that are skipped by default. If a snapshot managed by
+// another tool counted for the others as well, all others could be deleted, and the last usable one would be gone once
+// that tool cleans up its own.
+func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cutoff time.Time, includeSkipped bool) []volumesnapshotv1.VolumeSnapshot {
+	type group struct {
+		namespace, pvcName string
+		skippedByDefault   bool
+	}
+	groupOf := func(snapshot volumesnapshotv1.VolumeSnapshot) group {
+		return group{snapshot.GetNamespace(), sourcePVCName(snapshot), isSkippedByDefault(snapshot)}
+	}
+
+	var candidates []volumesnapshotv1.VolumeSnapshot
+	newestReady := map[group]volumesnapshotv1.VolumeSnapshot{}
 	for _, snapshot := range allSnapshots {
-		if !isPrunable(snapshot) || !isReady(snapshot) {
+		if snapshot.GetDeletionTimestamp() != nil || (isSkippedByDefault(snapshot) && !includeSkipped) {
 			continue
 		}
-		pvc := sourcePVC(snapshot)
-		if newest, ok := newestReady[pvc]; !ok || snapshot.CreationTimestamp.After(newest.CreationTimestamp.Time) {
-			newestReady[pvc] = snapshot
+		candidates = append(candidates, snapshot)
+		if !isReady(snapshot) || sourcePVCName(snapshot) == "" {
+			continue
+		}
+		key := groupOf(snapshot)
+		if newest, ok := newestReady[key]; !ok || snapshot.CreationTimestamp.After(newest.CreationTimestamp.Time) {
+			newestReady[key] = snapshot
 		}
 	}
 
 	var selected []volumesnapshotv1.VolumeSnapshot
-	for _, snapshot := range allSnapshots {
-		if !isPrunable(snapshot) || !snapshot.CreationTimestamp.Time.Before(cutoff) {
+	for _, snapshot := range candidates {
+		if !snapshot.CreationTimestamp.Time.Before(cutoff) {
 			continue
 		}
-		if newest, ok := newestReady[sourcePVC(snapshot)]; ok && newest.GetName() == snapshot.GetName() {
+		if newest, ok := newestReady[groupOf(snapshot)]; ok && newest.GetName() == snapshot.GetName() {
 			continue
 		}
 		selected = append(selected, snapshot)
@@ -140,22 +156,18 @@ func selectSnapshotsToPrune(allSnapshots []volumesnapshotv1.VolumeSnapshot, cuto
 	return selected
 }
 
-// isPrunable reports whether prune may delete the snapshot, regardless of its age. Snapshots that are already being
-// deleted are left out too, so they never count as the newest ready snapshot of a PVC.
-func isPrunable(snapshot volumesnapshotv1.VolumeSnapshot) bool {
-	pvcName := snapshot.Spec.Source.PersistentVolumeClaimName
+// isSkippedByDefault reports whether the snapshot has no source PVC (such as an imported one) or belongs to something
+// else, according to its owner references or managed-by label.
+func isSkippedByDefault(snapshot volumesnapshotv1.VolumeSnapshot) bool {
 	_, managed := snapshot.GetLabels()[managedByLabelKey]
-	return pvcName != nil && *pvcName != "" &&
-		len(snapshot.GetOwnerReferences()) == 0 &&
-		!managed &&
-		snapshot.GetDeletionTimestamp() == nil
+	return managed || len(snapshot.GetOwnerReferences()) > 0 || sourcePVCName(snapshot) == ""
 }
 
 func isReady(snapshot volumesnapshotv1.VolumeSnapshot) bool {
 	return snapshot.Status != nil && snapshot.Status.ReadyToUse != nil && *snapshot.Status.ReadyToUse
 }
 
-// sourcePVC returns the source PVC of a prunable snapshot.
-func sourcePVC(snapshot volumesnapshotv1.VolumeSnapshot) types.NamespacedName {
-	return types.NamespacedName{Namespace: snapshot.GetNamespace(), Name: *snapshot.Spec.Source.PersistentVolumeClaimName}
+// sourcePVCName returns the name of the source PVC, or an empty string if the snapshot has none.
+func sourcePVCName(snapshot volumesnapshotv1.VolumeSnapshot) string {
+	return ptr.Deref(snapshot.Spec.Source.PersistentVolumeClaimName, "")
 }

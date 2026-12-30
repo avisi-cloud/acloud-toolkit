@@ -8,10 +8,11 @@ import (
 )
 
 type pruneOptions struct {
-	olderThan     string
-	namespace     string
-	allNamespaces bool
-	dryRun        bool
+	olderThan      string
+	namespace      string
+	allNamespaces  bool
+	includeSkipped bool
+	dryRun         bool
 }
 
 func newPruneOptions() *pruneOptions {
@@ -22,6 +23,7 @@ func AddPruneFlags(flagSet *flag.FlagSet, opts *pruneOptions) {
 	flagSet.StringVar(&opts.olderThan, "older-than", "", "Prune snapshots older than this age, in days (30d) or as a Go duration (720h). Note that 30m means 30 minutes. (required)")
 	flagSet.StringVarP(&opts.namespace, "namespace", "n", "", "If present, the namespace scope for this CLI request. Otherwise uses the namespace from the current Kubernetes context")
 	flagSet.BoolVarP(&opts.allNamespaces, "all-namespaces", "A", false, "Prune snapshots in all namespaces")
+	flagSet.BoolVar(&opts.includeSkipped, "include-skipped", false, "Also prune the snapshots that are skipped by default: without a source PVC, with an owner reference or with an app.kubernetes.io/managed-by label")
 	flagSet.BoolVar(&opts.dryRun, "dry-run", true, "Only show the snapshots that would be deleted. Use --dry-run=false to delete them")
 }
 
@@ -38,11 +40,12 @@ func NewPruneCmd(runOptions *pruneOptions) *cobra.Command {
 
 By default it runs in dry-run mode, which only shows the snapshots that would be deleted. Use --dry-run=false to actually delete them. This is different from ` + "`acloud-toolkit snapshots delete`" + `, which deletes right away unless you pass --dry-run.
 
-The newest snapshot of each source PVC that is ready to use is always kept, whatever its age. The following snapshots are skipped, and don't count as the newest snapshot of a PVC:
+The newest snapshot of each source PVC that is ready to use is always kept, whatever its age. The following snapshots are skipped by default, and don't count as the newest snapshot of a PVC:
 - snapshots without a source PVC, such as imported snapshots
 - snapshots with an owner reference
 - snapshots with an ` + "`app.kubernetes.io/managed-by`" + ` label
-- snapshots that are already being deleted
+
+Use --include-skipped to prune these as well. The newest one of them that is ready to use is then also kept for each source PVC. Snapshots without a source PVC have no such protection: all of them older than the given age are deleted. Snapshots that are already being deleted are always skipped.
 
 Whether the underlying snapshot data is removed as well depends on the deletion policy of the VolumeSnapshotClass.`,
 		Example: `
@@ -54,14 +57,18 @@ acloud-toolkit snapshots prune -A --older-than 30d
 
 # Delete the snapshots older than 30 days in all namespaces:
 acloud-toolkit snapshots prune -A --older-than 30d --dry-run=false
+
+# Show what would be deleted when the snapshots that are skipped by default are included:
+acloud-toolkit snapshots prune -A --older-than 30d --include-skipped
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return snapshots.Prune(cmd.Context(), snapshots.PruneOpts{
-				OlderThan:     runOptions.olderThan,
-				Namespace:     runOptions.namespace,
-				AllNamespaces: runOptions.allNamespaces,
-				DryRun:        runOptions.dryRun,
+				OlderThan:      runOptions.olderThan,
+				Namespace:      runOptions.namespace,
+				AllNamespaces:  runOptions.allNamespaces,
+				IncludeSkipped: runOptions.includeSkipped,
+				DryRun:         runOptions.dryRun,
 			})
 		},
 	}

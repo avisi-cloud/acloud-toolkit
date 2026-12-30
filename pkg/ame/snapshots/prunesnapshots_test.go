@@ -85,14 +85,18 @@ func TestPruneSnapshots(t *testing.T) {
 	imported := newPVCSnapshot("ns-a", "imported", "", 90)
 	imported.Object["spec"] = map[string]any{"source": map[string]any{"volumeSnapshotContentName": "content"}}
 
+	recentImported := newPVCSnapshot("ns-a", "recent-imported", "", 1)
+	recentImported.Object["spec"] = imported.Object["spec"]
+
 	now := metav1.Now()
 	newestTerminating := newPVCSnapshot("ns-a", "newest-terminating", "data", 1)
 	newestTerminating.SetDeletionTimestamp(&now)
 	newestTerminating.SetFinalizers([]string{"example.com/finalizer"})
 
 	tests := map[string]struct {
-		snapshots []runtime.Object
-		expected  []string
+		snapshots      []runtime.Object
+		includeSkipped bool
+		expected       []string
 	}{
 		"deletes only snapshots older than the given age": {
 			snapshots: []runtime.Object{
@@ -155,12 +159,36 @@ func TestPruneSnapshots(t *testing.T) {
 			snapshots: []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), newestTerminating},
 			expected:  []string{"ns-a/old", "ns-a/newest-terminating"},
 		},
+		"include skipped: deletes old snapshots that are skipped by default": {
+			snapshots:      []runtime.Object{newPVCSnapshot("ns-a", "new", "data", 1), newestManaged, managed, owned, imported},
+			includeSkipped: true,
+			expected:       []string{"ns-a/new", "ns-a/newest-managed"},
+		},
+		"include skipped: keeps the newest ready one of both the regular and the skipped snapshots": {
+			snapshots: []runtime.Object{
+				newPVCSnapshot("ns-a", "regular-1", "data", 100),
+				newPVCSnapshot("ns-a", "regular-2", "data", 95),
+				managed,
+			},
+			includeSkipped: true,
+			expected:       []string{"ns-a/regular-2", "ns-a/managed"},
+		},
+		"include skipped: a recent snapshot without a source PVC is kept": {
+			snapshots:      []runtime.Object{recentImported, imported},
+			includeSkipped: true,
+			expected:       []string{"ns-a/recent-imported"},
+		},
+		"include skipped: a snapshot that is being deleted still does not count": {
+			snapshots:      []runtime.Object{newPVCSnapshot("ns-a", "old", "data", 90), newestTerminating},
+			includeSkipped: true,
+			expected:       []string{"ns-a/old", "ns-a/newest-terminating"},
+		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			client := newFakeSnapshotClient(test.snapshots...)
 
-			require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false))
+			require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, test.includeSkipped, false))
 
 			assert.ElementsMatch(t, test.expected, remainingSnapshots(t, client))
 		})
@@ -180,7 +208,7 @@ func prunableTestSnapshots() []runtime.Object {
 func TestPruneSnapshotsDryRun(t *testing.T) {
 	client := newFakeSnapshotClient(prunableTestSnapshots()...)
 
-	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, true))
+	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false, true))
 
 	assert.Len(t, remainingSnapshots(t, client), 5, "dry-run deletes nothing")
 }
@@ -188,7 +216,7 @@ func TestPruneSnapshotsDryRun(t *testing.T) {
 func TestPruneSnapshotsInOneNamespace(t *testing.T) {
 	client := newFakeSnapshotClient(prunableTestSnapshots()...)
 
-	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-a", testMaxAge, false))
+	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-a", testMaxAge, false, false))
 
 	assert.ElementsMatch(t, []string{"ns-a/new", "ns-b/new", "ns-b/old"}, remainingSnapshots(t, client))
 }
@@ -196,7 +224,7 @@ func TestPruneSnapshotsInOneNamespace(t *testing.T) {
 func TestPruneSnapshotsInAllNamespaces(t *testing.T) {
 	client := newFakeSnapshotClient(prunableTestSnapshots()...)
 
-	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false))
+	require.NoError(t, pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false, false))
 
 	assert.ElementsMatch(t, []string{"ns-a/new", "ns-b/new"}, remainingSnapshots(t, client))
 }
@@ -211,7 +239,7 @@ func TestPruneSnapshotsContinuesAfterFailedDelete(t *testing.T) {
 		return false, nil, nil
 	})
 
-	err := pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false)
+	err := pruneSnapshots(context.Background(), client, metav1.NamespaceAll, testMaxAge, false, false)
 
 	require.ErrorIs(t, err, errDelete)
 	assert.ErrorContains(t, err, "ns-a/old-1")
@@ -221,7 +249,7 @@ func TestPruneSnapshotsContinuesAfterFailedDelete(t *testing.T) {
 func TestPruneSnapshotsOnlyDeletesListedObject(t *testing.T) {
 	client := newFakeSnapshotClient(prunableTestSnapshots()...)
 
-	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-b", testMaxAge, false))
+	require.NoError(t, pruneSnapshots(context.Background(), client, "ns-b", testMaxAge, false, false))
 
 	var uids []types.UID
 	for _, action := range client.Actions() {
