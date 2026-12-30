@@ -42,7 +42,7 @@ func NewPruneCmd(runOptions *pruneOptions) *cobra.Command {
 
 By default it runs in dry-run mode, which only shows the snapshots that would be deleted. Use --dry-run=false to actually delete them. This is different from ` + "`acloud-toolkit snapshots delete`" + `, which deletes right away unless you pass --dry-run.
 
-The newest snapshot of each source PVC that is ready to use is kept, whatever its age. So if a PVC has only one snapshot, that snapshot is not deleted, even if it is older than the given age. Use --include-newest to prune these as well, which can delete the last usable snapshot of a PVC. Snapshots that are not ready are deleted once they are older than the given age. A PVC is recognized by its namespace and name: if it was deleted and created again under the same name, the snapshots of the old and the new volume count as snapshots of one PVC.
+The newest snapshot of each source PVC that is ready to use is kept, whatever its age. So if a PVC has only one ready snapshot, that snapshot is not deleted, even if it is older than the given age. Use --include-newest to prune these as well, which can delete the last usable snapshot of a PVC. Snapshots that are not ready are deleted once they are older than the given age. A PVC is recognized by its namespace and name: if it was deleted and created again under the same name, the snapshots of the old and the new volume count as snapshots of one PVC.
 
 The following snapshots are skipped by default, and don't count as the newest snapshot of a PVC:
 - snapshots without a source PVC, such as imported snapshots
